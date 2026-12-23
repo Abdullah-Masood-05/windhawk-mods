@@ -3000,6 +3000,33 @@ BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
 
     if ((nCmdShow == SW_RESTORE || nCmdShow == SW_SHOWNORMAL) && IsIconic(hWnd)) {
         if (g_openAnimation.load(std::memory_order_relaxed) && ShouldAnimateMinimizeRestore(hWnd)) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hWnd, &pid);
+            if (pid != GetCurrentProcessId()) {
+                // Another process's window (e.g. a third-party dock restoring an
+                // app) can't be cloaked from here - DWM answers E_ACCESSDENIED - so
+                // the genie would play over the already restored window. If the mod
+                // inside the window's own process can animate the restore, hand it
+                // over: SC_RESTORE reaches its DefWindowProcW_Hook, which cloaks and
+                // animates. Sent, not posted, so the window is restored by the time
+                // the caller gets control back, as with the real ShowWindow.
+                // Everything else (mod not loaded there, excluded program, dialog,
+                // hung window; SW_SHOWNORMAL, which SC_RESTORE doesn't match for a
+                // window minimized from maximized) restores untouched, no genie.
+                DWORD_PTR canAnimate = 0;
+                if (nCmdShow == SW_RESTORE && g_canAnimateMessage &&
+                    SendMessageTimeoutW(hWnd, g_canAnimateMessage, 0, 0,
+                                        SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &canAnimate) &&
+                    canAnimate) {
+                    BOOL wasVisible = IsWindowVisible(hWnd);
+                    AllowSetForegroundWindow(pid);   // the restore activates, as ShowWindow does
+                    if (SendMessageTimeoutW(hWnd, WM_SYSCOMMAND, SC_RESTORE, 0,
+                                            SMTO_ABORTIFHUNG, 1000, nullptr)) {
+                        return wasVisible;
+                    }
+                }
+                return ShowWindow_Original(hWnd, nCmdShow);
+            }
             MacGenieSetDwmTransitions(hWnd, FALSE);
             // Cloak (frame-level hide, no layered-surface rebuild flash) - MINE.
             MacGenieSetCloak(hWnd, TRUE);
